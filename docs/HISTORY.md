@@ -11287,3 +11287,52 @@ Tests: 4 nuevos (`tests/test_estado_de_repos.py`): compartido sucio se reporta; 
 de `agent_core/` no bloquea; las dos listas de directorios compartidos coinciden con las
 del drift checker (si divergen, el chequeo vigila donde el otro no mira); y una skill
 compartida sucia también se reporta.
+
+
+## Overhead de tokens fijo y calidad de imagen: medir antes de optimizar (2026-12-12)
+
+Dos síntomas sin relación aparente: el agente se sentía lento y las imágenes salían mal.
+Antes de tocar nada se midió, y las mediciones cambiaron el diagnóstico en los dos casos.
+
+**Lo medido (qwen3.5:4b en la iGPU, esta máquina).** El prefijo real de cada llamada al
+agente era de **7.099 tokens**, de los cuales ~6.000 (85%) eran los schemas de las 25
+herramientas: 18,3s de prefill en frío, 2,9s con la caché caliente y ~44 tok/s de
+decodificación. El clasificador del Conversation Engine costaba 2,07s con qwen2.5:3b;
+qwen3:1.7b baja a 1,04s (coincide con el 3b en 6 de 8 capacidades) y qwen3:0.6b a 0,60s
+(4 de 8: confunde `speech-to-text` con `text-to-speech`) — no valía la pena cambiar de
+modelo para ahorrar ~1s de un turno de 20-60s. El planner ya estaba apagado por config,
+así que el punto "una llamada menos" no existía.
+
+**Recorte del toolset: implementado, apagado por defecto.** `llm.tool_subset_by_capabilities`
+expone solo el núcleo (run_code, create_text_file, system_info, memoria y capa epistémica)
+más las herramientas de las capacidades que el Conversation Engine detectó para ese turno.
+Medido: **3.259-3.844 tokens y 8,3-9,8s de prefill**. Se agregó una red de seguridad que
+reintenta UNA vez el paso con el toolset completo si el modelo pide una herramienta real
+que quedó fuera. Aun así queda apagado, por un defecto que solo se ve al leer el prompt:
+el system prompt y el bloque de artefacto activo **nombran herramientas** (`analyze_image`,
+`image_editing`, `audio_generation`, `propose_project_files`) que el subconjunto puede
+ocultar, y le piden al modelo usarlas — instrucciones imposibles de cumplir. A eso se suma
+que la clasificación de capacidades puede errar. Preferible un toolset grande que uno
+recortado que miente.
+
+**Imágenes: no era el modelo, eran el idioma y los pasos.** El reporte real: "crea una
+golondrina" y "crea la imagen de un caracol" devolvieron dos aves tipo águila, deformadas,
+con las alas separadas del cuerpo; la segunda además con el prompt de la primera (deriva
+del modelo con el historial de la sesión). Medido con el mismo prompt: en español salían
+aves duplicadas y deformadas; **en inglés**, con `"single"` explícito, un solo sujeto. Y
+con **8 pasos** en vez de 4, anatomía coherente (113s vs 78s por imagen en CPU). El
+system prompt ahora exige el prompt de `image_generation` en inglés y prohíbe reutilizar
+el de un turno anterior. Verificado de punta a punta: "crea la imagen de un caracol"
+generó un caracol real en 2m35s.
+
+Lo que NO se resolvió: SDXL-Turbo sigue duplicando sujetos de vez en cuando (el caracol
+salió con dos cabezas). Es la misma limitación ya documentada en el caso de las naranjas,
+y con `guidance_scale: 0.0` (obligatorio en Turbo) no hay negative prompt que la corrija.
+
+**SDXL base: probado y descartado.** La alternativa obvia era un modelo no destilado.
+Medido: fp16 a 1024 y 30 pasos, **>22 minutos sin terminar** y 3,4GB de swap; fp32 a 768
+y 25 pasos tampoco terminó (los ~13,8GB de pesos no entran en 14GB de RAM). En esta
+máquina los 113s del turbo a 8 pasos son el techo práctico.
+
+Tests: 1696 passed, 4 skipped. Los 9 fallos de `test_kernel_bus_socket_server.py` son
+`AF_UNIX path too long` por el TMPDIR largo del sandbox de la sesión, no del cambio.
