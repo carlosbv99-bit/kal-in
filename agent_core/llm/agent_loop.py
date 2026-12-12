@@ -79,6 +79,29 @@ from utils.logger import get_logger
 
 logger = get_logger(__name__)
 
+# Herramientas que se exponen SIEMPRE cuando settings.llm.
+# tool_subset_by_capabilities está encendido — el resto aparece solo si
+# el Conversation Engine detectó la capacidad que resuelve (ver
+# agent_core/capability_broker.py). Criterio: ejecución/IO genérica
+# (run_code, create_text_file, system_info) y las dos capas que el
+# núcleo asume presentes en cualquier turno — memoria de sesión
+# (remember/recall) y capa epistémica (open_question,
+# record_hypothesis, epistemic_ledger, claim_verifier). Sacar estas
+# últimas no ahorra tokens de forma significativa (la capa entera son
+# ~4.4k chars de 21.7k) y sí rompería el flujo de "no lo sé" que
+# depende de ellas en CUALQUIER respuesta.
+_CORE_TOOL_NAMES: frozenset[str] = frozenset({
+    "run_code",
+    "create_text_file",
+    "system_info",
+    "remember",
+    "recall",
+    "open_question",
+    "record_hypothesis",
+    "epistemic_ledger",
+    "claim_verifier",
+})
+
 
 @dataclass
 class AgentTool:
@@ -192,6 +215,16 @@ Reglas:
   sola, no varias variantes. No encadenes herramientas extra (agregar texto/título, componer o
   combinar imágenes, o analizarla con analyze_image) a menos que el pedido lo mencione
   explícitamente.
+- El 'prompt' de image_generation escribilo SIEMPRE en INGLÉS, aunque el usuario hable en
+  español: SDXL está entrenado con descripciones en inglés y en español pierde fidelidad
+  (confirmado en uso: la misma petición en español generó aves duplicadas y deformadas que
+  en inglés salieron bien). Describí UN solo sujeto principal y decí "single" explícitamente
+  cuando el pedido sea de un objeto o animal único — evita que el modelo duplique el sujeto.
+- El prompt que le pases a image_generation (o el texto de audio/video) tiene que describir
+  EXACTAMENTE lo que pide el mensaje ACTUAL del usuario. Nunca reutilices ni adaptes el prompt
+  de una generación anterior de la conversación: si el mensaje nuevo cambia de sujeto, el
+  prompt cambia de sujeto con él. Ante la duda, el último mensaje del usuario manda sobre
+  cualquier cosa que se venía hablando antes.
 - Si el pedido especifica una CANTIDAD exacta de un objeto contable ("una/un X" alcanza,
   NO hace falta que diga "SOLO una/un X": pedir "una orca" ya implica una sola), puedes
   llamar UNA vez a analyze_image sobre tu propio resultado recién generado para confirmarlo,
@@ -384,16 +417,19 @@ class AgentLoop:
         client: str | None = None,
         required_capabilities: list[str] | None = None,
         session_id: str | None = None,
+        apply_subset: bool | None = None,
     ) -> dict[str, AgentTool]:
         if self._explicit_tools is not None:
             return self._explicit_tools
-        return self._build_tools_from_registry(client, required_capabilities, session_id)
+        return self._build_tools_from_registry(client, required_capabilities, session_id, apply_subset=apply_subset)
 
     def _build_tools_from_registry(
         self,
         client: str | None = None,
         required_capabilities: list[str] | None = None,
         session_id: str | None = None,
+        *,
+        apply_subset: bool | None = None,
     ) -> dict[str, AgentTool]:
         instance_tools: dict[str, Tool] = {
             "run_code": CodeExecutionTool(self.task_executor),
@@ -424,6 +460,18 @@ class AgentLoop:
             unlocked = capability_broker.tool_names_for(required_capabilities) & _MULTIMEDIA_TOOL_NAMES
             excluded = excluded - unlocked
         merged = {name: tool for name, tool in merged.items() if name not in excluded}
+        # Recorte por capacidades (ver utils/config.py::
+        # LLMConfig.tool_subset_by_capabilities y la constante
+        # _CORE_TOOL_NAMES de arriba): `required_capabilities is not
+        # None` es la única señal fiable de que el Conversation Engine
+        # respondió para ESTE turno — None (deshabilitado/caído, ver
+        # agent_core/routers/chat.py) deja el toolset completo, mismo
+        # comportamiento que sin esta opción.
+        if apply_subset is None:
+            apply_subset = settings.llm.tool_subset_by_capabilities
+        if apply_subset and required_capabilities is not None:
+            allowed = _CORE_TOOL_NAMES | capability_broker.tool_names_for(required_capabilities)
+            merged = {name: tool for name, tool in merged.items() if name in allowed}
         return {name: _agent_tool_from_tool(name, tool) for name, tool in merged.items()}
 
     def _extract_fallback_tool_call(self, content: str, tools: dict[str, AgentTool]) -> ToolCall | None:
@@ -590,6 +638,29 @@ class AgentLoop:
         max_steps = max_steps or settings.llm.max_agent_steps
         max_tool_repeats = max_tool_repeats or settings.llm.max_tool_repeats
         tools = self._current_tools(client, required_capabilities, session_id)
+        # Red de seguridad del recorte por capacidades (ver
+        # utils/config.py::LLMConfig.tool_subset_by_capabilities): si el
+        # modelo pide una herramienta REAL que quedó fuera del
+        # subconjunto (capacidad mal clasificada por el Conversation
+        # Engine), se reintenta el paso UNA vez con el toolset completo
+        # en vez de dejarlo sin la herramienta correcta. Se calcula
+        # perezosamente — nunca si el recorte no está activo.
+        full_tools: dict[str, AgentTool] | None = None
+        if (
+            self._explicit_tools is None
+            and settings.llm.tool_subset_by_capabilities
+            and required_capabilities is not None
+        ):
+            full_tools = self._current_tools(
+                client, required_capabilities, session_id, apply_subset=False,
+            )
+            # Traza deliberada: con el recorte activo, un fallo del tipo
+            # "no crea lo que le pido" es indistinguible de una deriva
+            # del modelo sin saber QUÉ herramientas recibió este turno.
+            logger.info(
+                f"Toolset recortado por capacidades {required_capabilities!r}: "
+                f"{len(tools)} de {len(full_tools)} herramientas ({', '.join(sorted(tools))})"
+            )
         # BUG REAL ENCONTRADO EN USO: session_context como un SEGUNDO
         # mensaje role="system" separado (en vez de fundido en el
         # primero) hacía que qwen3-coder:30b lo ignorara por completo —
@@ -604,6 +675,15 @@ class AgentLoop:
         if history:
             messages.extend(history)
         messages.append({"role": "user", "content": goal})
+        # Traza de diagnóstico (bug real reportado: "crea la imagen de
+        # un caracol" y generó otra golondrina). Sin este dato, en los
+        # logs no se puede distinguir "el modelo arrastró el tema de
+        # turnos anteriores" de "no recibió la herramienta/tarea
+        # correcta".
+        logger.info(
+            f"Turno: {len(history or [])} mensajes de historial, "
+            f"artefacto_activo={'sí' if session_context else 'no'}, {len(tools)} herramientas"
+        )
         steps: list[AgentStep] = []
         # Ver agent_core/llm/tool_repeat_limiter.py y
         # agent_core/llm/self_check_tracker.py para la historia completa
@@ -647,6 +727,24 @@ class AgentLoop:
                 if fallback is not None:
                     logger.info(f"Tool call detectado como texto plano (fallback, modelo sin tool-calling nativo): {fallback.name}")
                     effective_tool_calls = [fallback]
+
+            # Red de seguridad del recorte por capacidades (ver
+            # utils/config.py::LLMConfig.tool_subset_by_capabilities):
+            # el modelo pidió una herramienta que EXISTE pero quedó
+            # fuera del subconjunto — señal de que el Conversation
+            # Engine se equivocó de capacidad. Se reintenta este paso
+            # UNA vez con el toolset completo, sin ejecutar nada, en
+            # vez de contestarle "eso no es ninguna herramienta válida".
+            if full_tools is not None and effective_tool_calls:
+                faltantes = [tc.name for tc in effective_tool_calls if tc.name not in tools and tc.name in full_tools]
+                if faltantes:
+                    logger.warning(
+                        f"El modelo pidió {faltantes!r}, que quedó fuera del subconjunto por capacidades "
+                        f"({required_capabilities!r}): se reintenta el paso con el toolset completo."
+                    )
+                    tools = full_tools
+                    full_tools = None
+                    continue
 
             if not effective_tool_calls:
                 if self._looks_like_a_failed_tool_call_attempt(response.content, tools):

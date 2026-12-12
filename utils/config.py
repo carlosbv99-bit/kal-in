@@ -110,6 +110,22 @@ class LLMConfig(BaseModel):
     # arriba (proyecto Android multi-archivo) que necesita respuestas
     # largas — bajarlo de más truncaría trabajo legítimo, no solo bucles.
     max_response_tokens: int = 8192
+    # Recorte del toolset por capacidades (ver
+    # agent_core/llm/agent_loop.py::_build_tools_from_registry y
+    # agent_core/capability_broker.py): en la máquina de desarrollo
+    # actual el prefijo real de cada llamada al agente medía 7.099
+    # tokens, de los cuales ~6.000 eran los schemas de las 25
+    # herramientas (85%), y su prefill en frío costaba 18,1s (medido con
+    # qwen3.5:4b en iGPU, ver docs/HISTORY.md "overhead de tokens fijo").
+    # Con esto encendido se exponen solo las herramientas de núcleo más
+    # las que resuelven las capacidades que el Conversation Engine
+    # detectó para ESTE turno — ~3.000 tokens, ~7,6s de prefill.
+    #
+    # Default False a propósito: la única señal de capacidades es el
+    # Conversation Engine, que es fail-open (puede devolver None o
+    # equivocarse, ver conversation_engine.py). Sin señal fiable no se
+    # recorta nada — el comportamiento queda exactamente como siempre.
+    tool_subset_by_capabilities: bool = False
 
 
 class RuntimeSlotConfig(BaseModel):

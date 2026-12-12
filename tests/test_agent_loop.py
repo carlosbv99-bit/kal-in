@@ -1576,3 +1576,85 @@ def test_system_prompt_tells_the_model_to_locate_an_existing_defect_with_vision_
     """
     assert "llama primero a analyze_image" in SYSTEM_PROMPT
     assert "imagen YA EXISTENTE" in SYSTEM_PROMPT
+
+
+# --- Recorte del toolset por capacidades (overhead de tokens fijo) ---
+#
+# Ver utils/config.py::LLMConfig.tool_subset_by_capabilities: en la
+# máquina de desarrollo el prefijo real medía 7.099 tokens, ~6.000 de
+# ellos schemas de las 25 herramientas (85%). Con esto encendido se
+# exponen solo núcleo + capacidades detectadas por el Conversation
+# Engine — y NUNCA se pierde la señal de "no hay capacidades fiables".
+
+
+def test_tool_subset_is_off_by_default_and_sends_every_tool():
+    loop, fake_llm = _loop([ChatResponse(content="listo")], tools=None)
+
+    loop.run("hola", required_capabilities=["conversation"])
+
+    names = {s["function"]["name"] for s in fake_llm.calls[0]["tools"]}
+    assert "browser" in names
+    assert "image_generation" in names
+
+
+def test_tool_subset_enabled_keeps_core_and_capability_tools_only(monkeypatch):
+    from utils.config import settings
+
+    monkeypatch.setattr(settings.llm, "tool_subset_by_capabilities", True)
+    loop, fake_llm = _loop([ChatResponse(content="listo")], tools=None)
+
+    loop.run("generame un logo", required_capabilities=["image-generation"])
+
+    names = {s["function"]["name"] for s in fake_llm.calls[0]["tools"]}
+    # Núcleo presente siempre.
+    assert {"run_code", "system_info", "remember", "recall"} <= names
+    # Lo que pidió la capacidad, presente.
+    assert "image_generation" in names
+    # Lo que NO se pidió, fuera (esto es lo que ahorra los ~6.000 tokens).
+    assert "browser" not in names
+    assert "image_editing" not in names
+    assert "audio_generation" not in names
+
+
+def test_tool_subset_enabled_without_capabilities_signal_keeps_every_tool(monkeypatch):
+    from utils.config import settings
+
+    monkeypatch.setattr(settings.llm, "tool_subset_by_capabilities", True)
+    loop, fake_llm = _loop([ChatResponse(content="listo")], tools=None)
+
+    # required_capabilities=None: el Conversation Engine no dio señal
+    # fiable (deshabilitado, caído o None) — fail-open, toolset completo.
+    loop.run("hola")
+
+    names = {s["function"]["name"] for s in fake_llm.calls[0]["tools"]}
+    assert "browser" in names
+    assert "image_generation" in names
+
+
+def test_tool_subset_retries_with_full_toolset_when_model_asks_for_a_hidden_tool(monkeypatch):
+    """
+    Red de seguridad del recorte por capacidades: si el modelo pide una
+    herramienta REAL que quedó fuera del subconjunto (capacidad mal
+    clasificada), el paso se reintenta con el toolset completo en vez
+    de rechazarla como "herramienta inexistente".
+    """
+    from utils.config import settings
+
+    monkeypatch.setattr(settings.llm, "tool_subset_by_capabilities", True)
+    loop, fake_llm = _loop(
+        [
+            ChatResponse(content="", tool_calls=[ToolCall(name="image_generation", arguments={"prompt": "un gato"})]),
+            ChatResponse(content="listo"),
+        ],
+        tools=None,
+    )
+
+    result = loop.run("buscá el archivo más grande", required_capabilities=["coding"])
+
+    assert result.status == "success"
+    primer_envio = {s["function"]["name"] for s in fake_llm.calls[0]["tools"]}
+    segundo_envio = {s["function"]["name"] for s in fake_llm.calls[1]["tools"]}
+    assert "image_generation" not in primer_envio
+    assert "image_generation" in segundo_envio
+    # El primer intento NO se ejecutó: sólo se re-preguntó con más tools.
+    assert result.steps == []
