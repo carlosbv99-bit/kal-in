@@ -13,6 +13,9 @@ no solo un bug funcional.
 """
 from __future__ import annotations
 
+import pytest
+from docker.errors import NotFound
+
 from tests.conftest import requires_docker
 from utils.correlation import set_correlation_id
 
@@ -204,8 +207,24 @@ def test_timeout_seconds_override_allows_longer_execution(runner):
 
 
 def test_timeout_seconds_override_still_enforces_a_shorter_limit(runner):
-    result = runner.run("import time; time.sleep(10)", timeout_seconds=2)
+    # Docker usa el ID corto como hostname. Guardarlo antes de dormir
+    # distingue un timeout de ejecución de uno al descargar/crear la imagen.
+    code = (
+        "import socket, time\n"
+        "from pathlib import Path\n"
+        "Path('output/container').write_text(socket.gethostname())\n"
+        "time.sleep(10)"
+    )
+    result = runner.run(code, timeout_seconds=2, output_dir="output")
     assert result.status == "timeout"
+    container_id = result.output_files["container"].decode()
+    assert len(container_id) == 12 and all(c in "0123456789abcdef" for c in container_id)
+    try:
+        leftover = runner.client.containers.get(container_id)
+    except NotFound:
+        return
+    leftover.remove(force=True)
+    pytest.fail(f"El contenedor {container_id} seguía presente después del timeout")
 
 
 # --- Correlation ID (ver utils/correlation.py) dentro del contenedor ---
